@@ -3,7 +3,7 @@ import os
 import re
 import json
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone # <--- ДОБАВЛЕН timezone
 from collections import Counter
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, ChatJoinRequest, ChatMemberUpdated, BufferedInputFile
@@ -78,7 +78,6 @@ async def handle_join_request(update: ChatJoinRequest):
     if link_name not in stats: 
         stats[link_name] = {"requests": [], "joins": []}
 
-    # Считаем только уникальных
     if user_id not in stats[link_name]["requests"]:
         stats[link_name]["requests"].append(user_id)
         save_stats(stats)
@@ -90,7 +89,7 @@ async def handle_join_request(update: ChatJoinRequest):
         log_data.append({
             "link": link_name, 
             "user_id": user_id, 
-            "timestamp": int(datetime.now().timestamp())
+            "timestamp": int(datetime.now(timezone.utc).timestamp())
         })
         if len(log_data) > 10000: log_data = log_data[-10000:]
         
@@ -124,13 +123,15 @@ async def cmd_report(message: Message):
         uid = entry.get("user_id", str(entry["timestamp"]))
         total_unique.add((uid, entry["link"]))
         
-        dt = datetime.utcfromtimestamp(entry["timestamp"]) + timedelta(hours=3) # Киев
+        # Безопасная конвертация UTC в Киев
+        dt_utc = datetime.fromtimestamp(entry["timestamp"], timezone.utc)
+        dt_kyiv = dt_utc + timedelta(hours=3)
         
-        # СДВИГАЕМ ВРЕМЯ НА 07:00 (если время до 7 утра, относим к прошлому дню)
-        if dt.hour < 7:
-            dt = dt - timedelta(days=1)
+        # СДВИГАЕМ ВРЕМЯ НА 07:00
+        if dt_kyiv.hour < 7:
+            dt_kyiv = dt_kyiv - timedelta(days=1)
             
-        date_str = dt.strftime("%d.%m.%Y")
+        date_str = dt_kyiv.strftime("%d.%m.%Y")
         
         if date_str not in daily_unique: daily_unique[date_str] = set()
         daily_unique[date_str].add((uid, entry["link"]))
@@ -167,7 +168,7 @@ async def handle_unique_photo(message: Message):
     if count < 1 or count > 100: 
         return await message.reply("❌ От 1 до 100 копий.")
 
-    msg = await message.reply(f"⚙️ Уникализирую {count} копий (Визуал + Цифра)...")
+    msg = await message.reply(f"⚙️ Уникализирую {count} копий...")
     photo = message.photo[-1]
     file = await bot.get_file(photo.file_id)
     file_bytes = await bot.download_file(file.file_path)
@@ -185,7 +186,6 @@ async def handle_unique_photo(message: Message):
             for i in range(1, count + 1):
                 img = original_img.copy()
                 
-                # 1. Визуальная уникализация
                 angle = random.uniform(0.3, 2.7)
                 if random.choice([True, False]): angle = -angle
                 img = img.rotate(angle, resample=Image.BICUBIC, expand=False)
@@ -212,7 +212,6 @@ async def handle_unique_photo(message: Message):
                     filter_img = ImageEnhance.Contrast(img).enhance(1.15)
                     img = Image.blend(img, filter_img, random.uniform(0.2, 0.5))
                 
-                # 2. Цифровая уникализация
                 for _ in range(10):
                     x = random.randint(0, img.width - 1)
                     y = random.randint(0, img.height - 1)
@@ -261,16 +260,21 @@ async def handle_get_dashboard(request):
     today, yesterday = 0, 0
     if REQUESTS_LOG_FILE.exists():
         with open(REQUESTS_LOG_FILE, "r", encoding="utf-8") as f: log_data = json.load(f)
-        now = datetime.utcnow() + timedelta(hours=3) # Киев
         
-        # СДВИГАЕМ ВРЕМЯ НА 07:00
-        if now.hour < 7:
-            start_today = (now - timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
+        # Безопасный расчет времени
+        now_utc = datetime.now(timezone.utc)
+        now_kyiv = now_utc + timedelta(hours=3)
+        
+        if now_kyiv.hour < 7:
+            start_today_kyiv = (now_kyiv - timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
         else:
-            start_today = now.replace(hour=7, minute=0, second=0, microsecond=0)
+            start_today_kyiv = now_kyiv.replace(hour=7, minute=0, second=0, microsecond=0)
             
-        start_yesterday = start_today - timedelta(days=1)
-        st, sy = int(start_today.timestamp()), int(start_yesterday.timestamp())
+        start_yesterday_kyiv = start_today_kyiv - timedelta(days=1)
+        
+        # Переводим обратно в UTC timestamp для сравнения с логами
+        st = int((start_today_kyiv - timedelta(hours=3)).timestamp())
+        sy = int((start_yesterday_kyiv - timedelta(hours=3)).timestamp())
         
         today_users = set()
         yest_users = set()
@@ -291,17 +295,18 @@ async def handle_get_daily_report(request):
     cycles = {}
     for entry in log_data:
         uid = entry.get("user_id", str(entry["timestamp"]))
-        dt = datetime.utcfromtimestamp(entry["timestamp"]) + timedelta(hours=3)
+        # Безопасная конвертация
+        dt_utc = datetime.fromtimestamp(entry["timestamp"], timezone.utc)
+        dt_kyiv = dt_utc + timedelta(hours=3)
         
-        # СДВИГАЕМ ВРЕМЯ НА 07:00
-        if dt.hour < 7:
-            dt = dt - timedelta(days=1)
+        if dt_kyiv.hour < 7:
+            dt_kyiv = dt_kyiv - timedelta(days=1)
             
-        cycle_key = dt.strftime("%Y-%m-%d")
+        cycle_key = dt_kyiv.strftime("%Y-%m-%d")
         if cycle_key not in cycles: cycles[cycle_key] = set()
         cycles[cycle_key].add((uid, entry["link"]))
         
-    now_kyiv = datetime.utcnow() + timedelta(hours=3)
+    now_kyiv = datetime.now(timezone.utc) + timedelta(hours=3)
     
     if now_kyiv.hour < 7:
         current_cycle_date = (now_kyiv - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -319,7 +324,6 @@ async def handle_get_daily_report(request):
         start_date = temp_date
         end_date = start_date + timedelta(days=1)
         
-        # Красиво выводим время 07:00 - 07:00
         period_str = f"{start_date.strftime('%d.%m')} 07:00 — {end_date.strftime('%d.%m')} 07:00"
         
         cycle_users = cycles.get(cycle_key, set())
