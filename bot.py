@@ -3,7 +3,7 @@ import os
 import re
 import json
 from pathlib import Path
-from datetime import datetime, timedelta, timezone # <--- ДОБАВЛЕН timezone
+from datetime import datetime, timedelta, timezone
 from collections import Counter
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, ChatJoinRequest, ChatMemberUpdated, BufferedInputFile
@@ -67,6 +67,34 @@ def load_messages():
 def save_messages(messages):
     with open(MESSAGES_FILE, "w", encoding="utf-8") as f: json.dump(messages, f, ensure_ascii=False, indent=2)
 
+# =====================================================================
+# --- ЕДИНАЯ ФУНКЦИЯ РАСЧЕТА ЦИКЛОВ (ИСПОЛЬЗУЕТСЯ ВЕЗДЕ) ---
+# =====================================================================
+def get_cycles():
+    """Возвращает словарь: { "YYYY-MM-DD": set(уникальные_заявки) }"""
+    if not REQUESTS_LOG_FILE.exists(): return {}
+    
+    with open(REQUESTS_LOG_FILE, "r", encoding="utf-8") as f: 
+        log_data = json.load(f)
+    
+    cycles = {}
+    for entry in log_data:
+        uid = entry.get("user_id", str(entry["timestamp"]))
+        # Безопасная конвертация в Киев (UTC+3)
+        dt_utc = datetime.fromtimestamp(entry["timestamp"], timezone.utc)
+        dt_kyiv = dt_utc + timedelta(hours=3)
+        
+        # СДВИГАЕМ ВРЕМЯ НА 07:00 (если до 7 утра, относим к прошлому дню)
+        if dt_kyiv.hour < 7:
+            dt_kyiv -= timedelta(days=1)
+            
+        cycle_key = dt_kyiv.strftime("%Y-%m-%d")
+        if cycle_key not in cycles: 
+            cycles[cycle_key] = set()
+        cycles[cycle_key].add((uid, entry["link"]))
+        
+    return cycles
+
 # --- СБОР СТАТИСТИКИ ---
 @dp.chat_join_request()
 async def handle_join_request(update: ChatJoinRequest):
@@ -111,36 +139,24 @@ async def handle_user_join(update: ChatMemberUpdated):
 # --- КОМАНДА /report ---
 @dp.message(Command("report"))
 async def cmd_report(message: Message):
-    if not REQUESTS_LOG_FILE.exists():
+    cycles = get_cycles()
+    if not cycles:
         return await message.answer("Данных пока нет.")
         
-    with open(REQUESTS_LOG_FILE, "r", encoding="utf-8") as f: log_data = json.load(f)
-    
-    daily_unique = {}
-    total_unique = set()
-    
-    for entry in log_data:
-        uid = entry.get("user_id", str(entry["timestamp"]))
-        total_unique.add((uid, entry["link"]))
-        
-        # Безопасная конвертация UTC в Киев
-        dt_utc = datetime.fromtimestamp(entry["timestamp"], timezone.utc)
-        dt_kyiv = dt_utc + timedelta(hours=3)
-        
-        # СДВИГАЕМ ВРЕМЯ НА 07:00
-        if dt_kyiv.hour < 7:
-            dt_kyiv = dt_kyiv - timedelta(days=1)
-            
-        date_str = dt_kyiv.strftime("%d.%m.%Y")
-        
-        if date_str not in daily_unique: daily_unique[date_str] = set()
-        daily_unique[date_str].add((uid, entry["link"]))
-
     report_text = "📊 <b>Отчет по заявкам (с 07:00 до 07:00):</b>\n\n"
-    for date_str, users in sorted(daily_unique.items(), reverse=True)[:7]:
-        report_text += f"За {date_str}: {len(users)} заявок\n"
+    
+    for cycle_key in sorted(cycles.keys(), reverse=True)[:7]:
+        date_obj = datetime.strptime(cycle_key, "%Y-%m-%d")
+        next_date = date_obj + timedelta(days=1)
+        period_str = f"{date_obj.strftime('%d.%m')} 07:00 — {next_date.strftime('%d.%m')} 07:00"
         
-    report_text += f"\n📈 <b>Всего за все время (уникальных):</b> {len(total_unique)} заявок"
+        users = cycles[cycle_key]
+        report_text += f"За {period_str}: {len(users)} заявок\n"
+        
+    all_unique = set()
+    for users in cycles.values(): all_unique.update(users)
+        
+    report_text += f"\n📈 <b>Всего за все время (уникальных):</b> {len(all_unique)} заявок"
     
     stats = load_stats()
     old_base = 0
@@ -257,61 +273,35 @@ async def handle_get_dashboard(request):
     stats = load_stats()
     total = sum(len(v.get("requests", [])) for v in stats.values())
     
-    today, yesterday = 0, 0
-    if REQUESTS_LOG_FILE.exists():
-        with open(REQUESTS_LOG_FILE, "r", encoding="utf-8") as f: log_data = json.load(f)
+    cycles = get_cycles()
+    
+    now_utc = datetime.now(timezone.utc)
+    now_kyiv = now_utc + timedelta(hours=3)
+    
+    if now_kyiv.hour < 7:
+        current_date = (now_kyiv - timedelta(days=1)).strftime("%Y-%m-%d")
+        yesterday_date = (now_kyiv - timedelta(days=2)).strftime("%Y-%m-%d")
+    else:
+        current_date = now_kyiv.strftime("%Y-%m-%d")
+        yesterday_date = (now_kyiv - timedelta(days=1)).strftime("%Y-%m-%d")
         
-        # Безопасный расчет времени
-        now_utc = datetime.now(timezone.utc)
-        now_kyiv = now_utc + timedelta(hours=3)
-        
-        if now_kyiv.hour < 7:
-            start_today_kyiv = (now_kyiv - timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
-        else:
-            start_today_kyiv = now_kyiv.replace(hour=7, minute=0, second=0, microsecond=0)
-            
-        start_yesterday_kyiv = start_today_kyiv - timedelta(days=1)
-        
-        # Переводим обратно в UTC timestamp для сравнения с логами
-        st = int((start_today_kyiv - timedelta(hours=3)).timestamp())
-        sy = int((start_yesterday_kyiv - timedelta(hours=3)).timestamp())
-        
-        today_users = set()
-        yest_users = set()
-        for e in log_data:
-            uid = e.get("user_id", str(e["timestamp"]))
-            if e["timestamp"] >= st: today_users.add((uid, e["link"]))
-            elif sy <= e["timestamp"] < st: yest_users.add((uid, e["link"]))
-        today = len(today_users)
-        yesterday = len(yest_users)
+    today = len(cycles.get(current_date, set()))
+    yesterday = len(cycles.get(yesterday_date, set()))
             
     return web.json_response({"total_requests": total, "today_requests": today, "yesterday_requests": yesterday}, headers={"Access-Control-Allow-Origin": "*"})
 
 async def handle_get_daily_report(request):
     report = {"history": []}
-    if not REQUESTS_LOG_FILE.exists(): return web.json_response(report, headers={"Access-Control-Allow-Origin": "*"})
-    with open(REQUESTS_LOG_FILE, "r", encoding="utf-8") as f: log_data = json.load(f)
+    cycles = get_cycles()
+    if not cycles: return web.json_response(report, headers={"Access-Control-Allow-Origin": "*"})
     
-    cycles = {}
-    for entry in log_data:
-        uid = entry.get("user_id", str(entry["timestamp"]))
-        # Безопасная конвертация
-        dt_utc = datetime.fromtimestamp(entry["timestamp"], timezone.utc)
-        dt_kyiv = dt_utc + timedelta(hours=3)
-        
-        if dt_kyiv.hour < 7:
-            dt_kyiv = dt_kyiv - timedelta(days=1)
-            
-        cycle_key = dt_kyiv.strftime("%Y-%m-%d")
-        if cycle_key not in cycles: cycles[cycle_key] = set()
-        cycles[cycle_key].add((uid, entry["link"]))
-        
-    now_kyiv = datetime.now(timezone.utc) + timedelta(hours=3)
+    now_utc = datetime.now(timezone.utc)
+    now_kyiv = now_utc + timedelta(hours=3)
     
     if now_kyiv.hour < 7:
-        current_cycle_date = (now_kyiv - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        current_cycle_date = (now_kyiv - timedelta(days=1)).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
     else:
-        current_cycle_date = now_kyiv.replace(hour=0, minute=0, second=0, microsecond=0)
+        current_cycle_date = now_kyiv.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
 
     if cycles:
         earliest_date = datetime.strptime(min(cycles.keys()), "%Y-%m-%d")
