@@ -11,6 +11,13 @@ from aiogram.filters import Command, ChatMemberUpdatedFilter, JOIN_TRANSITION
 from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest
 from aiohttp import web
 
+# Импорты для уникализатора
+from PIL import Image, ImageEnhance
+import piexif
+import random
+import io
+import zipfile
+
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("BOT_TOKEN")
 PORT = int(os.getenv("PORT", 8080)) 
@@ -71,6 +78,7 @@ async def handle_join_request(update: ChatJoinRequest):
     if link_name not in stats: 
         stats[link_name] = {"requests": [], "joins": []}
 
+    # Считаем только уникальных
     if user_id not in stats[link_name]["requests"]:
         stats[link_name]["requests"].append(user_id)
         save_stats(stats)
@@ -116,13 +124,18 @@ async def cmd_report(message: Message):
         uid = entry.get("user_id", str(entry["timestamp"]))
         total_unique.add((uid, entry["link"]))
         
-        dt = datetime.utcfromtimestamp(entry["timestamp"]) + timedelta(hours=3)
+        dt = datetime.utcfromtimestamp(entry["timestamp"]) + timedelta(hours=3) # Киев
+        
+        # СДВИГАЕМ ВРЕМЯ НА 07:00 (если время до 7 утра, относим к прошлому дню)
+        if dt.hour < 7:
+            dt = dt - timedelta(days=1)
+            
         date_str = dt.strftime("%d.%m.%Y")
         
         if date_str not in daily_unique: daily_unique[date_str] = set()
         daily_unique[date_str].add((uid, entry["link"]))
 
-    report_text = "📊 <b>Отчет по заявкам:</b>\n\n"
+    report_text = "📊 <b>Отчет по заявкам (с 07:00 до 07:00):</b>\n\n"
     for date_str, users in sorted(daily_unique.items(), reverse=True)[:7]:
         report_text += f"За {date_str}: {len(users)} заявок\n"
         
@@ -139,15 +152,14 @@ async def cmd_report(message: Message):
 
     await message.answer(report_text, parse_mode="HTML")
 
-# --- УНИКАЛИЗАТОР ФОТО (ВОЗВРАЩЕН) ---
+# --- УНИКАЛИЗАТОР ФОТО ---
 @dp.message(F.photo)
 async def handle_unique_photo(message: Message):
     caption = message.caption or ""
-    # Парсим подпись: "Название 50" (тире и пробелы вокруг цифры тоже учитываются)
     match = re.search(r'^(.+?)[\s\-—]+(\d+)$', caption.strip())
     
     if not match: 
-        return await message.reply("⚠️ Подпиши фото в формате:\n<code>Название 50</code>\n(где 50 — количество копий)", parse_mode="HTML")
+        return await message.reply("⚠️ Подпиши фото в формате:\n<code>Название 50</code>", parse_mode="HTML")
         
     base_name = match.group(1).strip()
     count = int(match.group(2))
@@ -155,33 +167,61 @@ async def handle_unique_photo(message: Message):
     if count < 1 or count > 100: 
         return await message.reply("❌ От 1 до 100 копий.")
 
-    msg = await message.reply(f"⚙️ Уникализирую {count} копий...")
+    msg = await message.reply(f"⚙️ Уникализирую {count} копий (Визуал + Цифра)...")
     photo = message.photo[-1]
     file = await bot.get_file(photo.file_id)
     file_bytes = await bot.download_file(file.file_path)
     temp_path = data_dir / f"temp_{message.from_user.id}.jpg"
     with open(temp_path, "wb") as f: f.write(file_bytes.read())
 
-    from PIL import Image, ImageEnhance
-    import piexif, random, io, zipfile
-
     invisible_chars = ["\u200b", "\u200c", "\u200d", "\ufeff"] 
     similar_chars = {'А': 'A', 'В': 'B', 'С': 'C', 'Е': 'E', 'Н': 'H', 'К': 'K', 'М': 'M', 'О': 'O', 'Р': 'P', 'Т': 'T', 'Х': 'X', 'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'у': 'y', 'х': 'x'}
     
     try:
-        original_img = Image.open(temp_path)
+        original_img = Image.open(temp_path).convert("RGB")
         zip_buffer = io.BytesIO()
+        
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
             for i in range(1, count + 1):
-                clean_img = Image.new(original_img.mode, original_img.size)
-                clean_img.putdata(list(original_img.getdata()))
-                clean_img = clean_img.resize((clean_img.width + random.choice([-1, 1]), clean_img.height + random.choice([-1, 1])), Image.Resampling.LANCZOS)
-                enhancer = ImageEnhance.Brightness(clean_img)
-                clean_img = enhancer.enhance(1.0 + random.uniform(-0.015, 0.015))
+                img = original_img.copy()
+                
+                # 1. Визуальная уникализация
+                angle = random.uniform(0.3, 2.7)
+                if random.choice([True, False]): angle = -angle
+                img = img.rotate(angle, resample=Image.BICUBIC, expand=False)
+                
+                img = ImageEnhance.Brightness(img).enhance(1.0 + random.uniform(-0.04, 0.04))
+                img = ImageEnhance.Contrast(img).enhance(1.0 + random.uniform(-0.05, 0.05))
+                img = ImageEnhance.Color(img).enhance(1.0 + random.uniform(-0.04, 0.05))
+                img = ImageEnhance.Sharpness(img).enhance(1.0 + random.uniform(-0.05, 0.05))
+                
+                warmth = random.uniform(-0.03, 0.03)
+                r, g, b = img.split()
+                r = r.point(lambda x: min(255, int(x * (1 + warmth))))
+                b = b.point(lambda x: min(255, int(x * (1 - warmth))))
+                img = Image.merge("RGB", (r, g, b))
+                
+                filter_choice = random.choice(['warm', 'cool', 'contrast', 'none'])
+                if filter_choice == 'warm':
+                    filter_img = ImageEnhance.Color(img).enhance(1.1)
+                    img = Image.blend(img, filter_img, random.uniform(0.3, 0.7))
+                elif filter_choice == 'cool':
+                    filter_img = ImageEnhance.Color(img).enhance(0.9)
+                    img = Image.blend(img, filter_img, random.uniform(0.3, 0.7))
+                elif filter_choice == 'contrast':
+                    filter_img = ImageEnhance.Contrast(img).enhance(1.15)
+                    img = Image.blend(img, filter_img, random.uniform(0.2, 0.5))
+                
+                # 2. Цифровая уникализация
                 for _ in range(10):
-                    clean_img.putpixel((random.randint(0, clean_img.width - 1), random.randint(0, clean_img.height - 1)), (random.randint(0, 255), random.randint(0, 255), random.randint(0, 255)))
+                    x = random.randint(0, img.width - 1)
+                    y = random.randint(0, img.height - 1)
+                    img.putpixel((x, y), (random.randint(0, 255), random.randint(0, 255), random.randint(0, 255)))
+                
+                img = img.resize((img.width + random.choice([-1, 1]), img.height + random.choice([-1, 1])), Image.Resampling.LANCZOS)
+                
                 img_byte_arr = io.BytesIO()
-                clean_img.save(img_byte_arr, format='JPEG', quality=random.randint(92, 98), exif=piexif.dump({}))
+                img.save(img_byte_arr, format='JPEG', quality=random.randint(85, 98), exif=piexif.dump({}))
                 img_byte_arr.seek(0)
                 
                 new_name = base_name
@@ -189,11 +229,14 @@ async def handle_unique_photo(message: Message):
                     char_to_replace = random.choice(list(similar_chars.keys()))
                     if char_to_replace in new_name: new_name = new_name.replace(char_to_replace, similar_chars[char_to_replace], 1)
                 new_name += random.choice(invisible_chars)
+                
                 zip_file.writestr(f"{new_name}_{i}.jpg", img_byte_arr.read())
+                
         zip_buffer.seek(0)
         document = BufferedInputFile(zip_buffer.read(), filename=f"{base_name}.zip")
         await message.reply_document(document, caption=f"✅ Готово! {count} уникальных копий.")
-    except Exception as e: await message.reply(f"⚠️ Ошибка: {e}")
+    except Exception as e: 
+        await message.reply(f"⚠️ Ошибка: {e}")
     finally:
         if temp_path.exists(): os.remove(temp_path)
         await msg.delete()
@@ -218,8 +261,14 @@ async def handle_get_dashboard(request):
     today, yesterday = 0, 0
     if REQUESTS_LOG_FILE.exists():
         with open(REQUESTS_LOG_FILE, "r", encoding="utf-8") as f: log_data = json.load(f)
-        now = datetime.utcnow() + timedelta(hours=3)
-        start_today = now.replace(hour=15, minute=0, second=0, microsecond=0) if now.hour >= 15 else (now - timedelta(days=1)).replace(hour=15, minute=0, second=0, microsecond=0)
+        now = datetime.utcnow() + timedelta(hours=3) # Киев
+        
+        # СДВИГАЕМ ВРЕМЯ НА 07:00
+        if now.hour < 7:
+            start_today = (now - timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
+        else:
+            start_today = now.replace(hour=7, minute=0, second=0, microsecond=0)
+            
         start_yesterday = start_today - timedelta(days=1)
         st, sy = int(start_today.timestamp()), int(start_yesterday.timestamp())
         
@@ -243,13 +292,18 @@ async def handle_get_daily_report(request):
     for entry in log_data:
         uid = entry.get("user_id", str(entry["timestamp"]))
         dt = datetime.utcfromtimestamp(entry["timestamp"]) + timedelta(hours=3)
-        if dt.hour < 15: dt = dt - timedelta(days=1)
+        
+        # СДВИГАЕМ ВРЕМЯ НА 07:00
+        if dt.hour < 7:
+            dt = dt - timedelta(days=1)
+            
         cycle_key = dt.strftime("%Y-%m-%d")
         if cycle_key not in cycles: cycles[cycle_key] = set()
         cycles[cycle_key].add((uid, entry["link"]))
         
     now_kyiv = datetime.utcnow() + timedelta(hours=3)
-    if now_kyiv.hour < 15:
+    
+    if now_kyiv.hour < 7:
         current_cycle_date = (now_kyiv - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     else:
         current_cycle_date = now_kyiv.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -264,7 +318,9 @@ async def handle_get_daily_report(request):
         cycle_key = temp_date.strftime("%Y-%m-%d")
         start_date = temp_date
         end_date = start_date + timedelta(days=1)
-        period_str = f"{start_date.strftime('%d.%m')} 15:00 — {end_date.strftime('%d.%m')} 15:00"
+        
+        # Красиво выводим время 07:00 - 07:00
+        period_str = f"{start_date.strftime('%d.%m')} 07:00 — {end_date.strftime('%d.%m')} 07:00"
         
         cycle_users = cycles.get(cycle_key, set())
         total_in_cycle = len(cycle_users)
