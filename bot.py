@@ -224,7 +224,21 @@ async def handle_chat_member_changes(update: ChatMemberUpdated):
         record_channel_leave(user.id)
         print(f"Канал: вышел user={user.id}")
 
-# --- API ДЛЯ MINI APP ---
+# --- ФУНКЦИИ ДЛЯ API ---
+def get_cycles():
+    if not REQUESTS_LOG_FILE.exists(): return {}
+    with open(REQUESTS_LOG_FILE, "r", encoding="utf-8") as f: log_data = json.load(f)
+    cycles = {}
+    for entry in log_data:
+        uid = entry.get("user_id", str(entry["timestamp"]))
+        dt_utc = datetime.fromtimestamp(entry["timestamp"], timezone.utc)
+        dt_kyiv = dt_utc + timedelta(hours=3)
+        if dt_kyiv.hour < 7: dt_kyiv -= timedelta(days=1)
+        cycle_key = dt_kyiv.strftime("%Y-%m-%d")
+        if cycle_key not in cycles: cycles[cycle_key] = set()
+        cycles[cycle_key].add((uid, entry["link"]))
+    return cycles
+
 async def handle_get_dashboard(request):
     stats = load_stats()
     total = sum(len(v.get("requests", [])) for v in stats.values())
@@ -249,27 +263,13 @@ async def handle_get_dashboard(request):
         "today_requests": today_requests, 
         "current_subs": current_subs,
         "leaves_today_new": len(left_from_today),
-        "leaves_today_total": len(all_left_today) # Общее число отписок за сегодня
+        "leaves_today_total": len(all_left_today)
     }, headers={"Access-Control-Allow-Origin": "*"})
 
 async def handle_get_history(request):
     history = load_json(HISTORY_FILE)
     sorted_history = [history[k] for k in sorted(history.keys(), reverse=True)]
     return web.json_response(sorted_history, headers={"Access-Control-Allow-Origin": "*"})
-
-def get_cycles():
-    if not REQUESTS_LOG_FILE.exists(): return {}
-    with open(REQUESTS_LOG_FILE, "r", encoding="utf-8") as f: log_data = json.load(f)
-    cycles = {}
-    for entry in log_data:
-        uid = entry.get("user_id", str(entry["timestamp"]))
-        dt_utc = datetime.fromtimestamp(entry["timestamp"], timezone.utc)
-        dt_kyiv = dt_utc + timedelta(hours=3)
-        if dt_kyiv.hour < 7: dt_kyiv -= timedelta(days=1)
-        cycle_key = dt_kyiv.strftime("%Y-%m-%d")
-        if cycle_key not in cycles: cycles[cycle_key] = set()
-        cycles[cycle_key].add((uid, entry["link"]))
-    return cycles
 
 async def handle_get_settings(request): return web.json_response(load_settings(), headers={"Access-Control-Allow-Origin": "*"})
 
@@ -519,7 +519,7 @@ async def main():
     app = web.Application()
     app.router.add_get('/api/stats', handle_get_stats)
     app.router.add_get('/api/dashboard', handle_get_dashboard)
-    app.router.add_get('/api/history', handle_get_history) # <--- НОВЫЙ РОУТ
+    app.router.add_get('/api/history', handle_get_history)
     app.router.add_get('/api/settings', handle_get_settings)
     app.router.add_post('/api/settings', handle_save_settings)
     app.router.add_options('/api/settings', handle_save_settings)
