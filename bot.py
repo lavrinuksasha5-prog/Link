@@ -23,7 +23,7 @@ TOKEN = os.getenv("BOT_TOKEN")
 PORT = int(os.getenv("PORT", 8080)) 
 SOURCE_CHANNEL_ID = -1004306238403 
 STORAGE_CHANNEL_ID = -1003721670958
-ADMIN_ID = 8720671692 # Твой ID для получения отчета в 07:00
+ADMIN_ID = 8720671692 # Твой ID для получения сводки в 07:00
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -37,6 +37,7 @@ MESSAGES_FILE = data_dir / "messages.json"
 REQUESTS_LOG_FILE = data_dir / "requests_log.json"
 SETTINGS_FILE = data_dir / "settings.json"
 DAILY_SUBS_FILE = data_dir / "daily_subs.json"
+HISTORY_FILE = data_dir / "history.json"
 
 # --- ФАЙЛЫ ---
 def load_json(file: Path):
@@ -65,7 +66,7 @@ def load_settings():
 
 def save_settings(settings): save_json(SETTINGS_FILE, settings)
 
-# --- ЛОГИКА СУТОЧНОЙ СТАТИСТИКИ (ИЗ BOT 4.PY) ---
+# --- ЛОГИКА СУТОЧНОЙ СТАТИСТИКИ ---
 TZ = timezone(timedelta(hours=3)) # Киев/Одесса
 DAILY_REPORT_HOUR = 7
 
@@ -125,7 +126,34 @@ def build_today_subs_report() -> str:
         f"📉 Всего отписок с 07:00: <b>{all_left_cnt}</b>"
     )
 
-# --- ЕЖЕДНЕВНЫЙ ОТЧЕТ В 07:00 ---
+# --- СОХРАНЕНИЕ ИСТОРИИ ---
+def save_daily_history():
+    anchor = get_today_7am()
+    d = load_daily_subs()
+    joined_today = d.get("joined", {})
+    left_from_today = [uid for uid in d.get("left_from_today", []) if uid in joined_today]
+    all_left_today = d.get("all_left_today", [])
+
+    total_joined = len(joined_today)
+    left_today_cnt = len(left_from_today)
+    stayed_today = max(0, total_joined - left_today_cnt)
+    all_left_cnt = len(all_left_today)
+    churn_pct = (left_today_cnt / total_joined * 100) if total_joined > 0 else 0.0
+
+    history = load_json(HISTORY_FILE)
+    if not isinstance(history, dict): history = {}
+    
+    date_key = anchor.strftime("%Y-%m-%d")
+    history[date_key] = {
+        "date_str": anchor.strftime("%d.%m.%Y"),
+        "total_joined": total_joined,
+        "left_today": left_today_cnt,
+        "stayed_today": stayed_today,
+        "all_left": all_left_cnt,
+        "churn_pct": round(churn_pct, 1)
+    }
+    save_json(HISTORY_FILE, history)
+
 async def daily_7am_reporter():
     while True:
         try:
@@ -135,6 +163,7 @@ async def daily_7am_reporter():
             sleep_sec = max(1.0, (target - now).total_seconds())
             await asyncio.sleep(sleep_sec)
             
+            save_daily_history()
             report_text = build_today_subs_report()
             await bot.send_message(ADMIN_ID, report_text, parse_mode="HTML")
             
@@ -214,18 +243,19 @@ async def handle_get_dashboard(request):
     joined_today = d.get("joined", {})
     left_from_today = [uid for uid in d.get("left_from_today", []) if uid in joined_today]
     all_left_today = d.get("all_left_today", [])
-    
-    # "Старички" - это все отписки минус сегодняшние
-    left_old_today = [uid for uid in all_left_today if uid not in joined_today]
 
     return web.json_response({
         "total_requests": total, 
         "today_requests": today_requests, 
         "current_subs": current_subs,
         "leaves_today_new": len(left_from_today),
-        "leaves_today_old": len(left_old_today),
         "leaves_today_total": len(all_left_today) # Общее число отписок за сегодня
     }, headers={"Access-Control-Allow-Origin": "*"})
+
+async def handle_get_history(request):
+    history = load_json(HISTORY_FILE)
+    sorted_history = [history[k] for k in sorted(history.keys(), reverse=True)]
+    return web.json_response(sorted_history, headers={"Access-Control-Allow-Origin": "*"})
 
 def get_cycles():
     if not REQUESTS_LOG_FILE.exists(): return {}
@@ -338,7 +368,7 @@ async def handle_delete_links(request):
                 try: await bot.delete_message(chat_id=STORAGE_CHANNEL_ID, message_id=msgs[ch])
                 except: pass
                 del msgs[ch]
-        save_stats(stats); save_links(links); save_messages(msgs)
+        save_json(STATS_FILE, stats); save_links(links); save_messages(msgs)
         return web.json_response({"status": "ok", "deleted": count}, headers=headers)
     except Exception as e: return web.json_response({"status": "error", "message": str(e)}, status=500, headers=headers)
 
@@ -362,12 +392,13 @@ async def cmd_delete(message: Message):
             try: await bot.delete_message(chat_id=STORAGE_CHANNEL_ID, message_id=msgs[ch])
             except: pass
             del msgs[ch]
-    save_stats(stats); save_links(links); save_messages(msgs)
+    save_json(STATS_FILE, stats); save_links(links); save_messages(msgs)
     await message.answer(f"✅ Удалено: {count}")
 
 @dp.message(Command("today"))
 async def cmd_today_stats(message: Message):
     if message.from_user.id != ADMIN_ID: return
+    save_daily_history()
     await message.answer(build_today_subs_report(), parse_mode="HTML")
 
 @dp.message(Command("start"))
@@ -488,6 +519,7 @@ async def main():
     app = web.Application()
     app.router.add_get('/api/stats', handle_get_stats)
     app.router.add_get('/api/dashboard', handle_get_dashboard)
+    app.router.add_get('/api/history', handle_get_history) # <--- НОВЫЙ РОУТ
     app.router.add_get('/api/settings', handle_get_settings)
     app.router.add_post('/api/settings', handle_save_settings)
     app.router.add_options('/api/settings', handle_save_settings)
