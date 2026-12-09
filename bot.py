@@ -97,6 +97,7 @@ def record_channel_join(user_id: int):
     d["joined"][uid] = datetime.now(TZ).timestamp()
     if uid in d["left_from_today"]: d["left_from_today"].remove(uid)
     save_json(DAILY_SUBS_FILE, d)
+    save_daily_history() # Обновляем историю в реальном времени
 
 def record_channel_leave(user_id: int):
     d = load_daily_subs()
@@ -104,6 +105,7 @@ def record_channel_leave(user_id: int):
     if uid not in d["all_left_today"]: d["all_left_today"].append(uid)
     if uid in d["joined"] and uid not in d["left_from_today"]: d["left_from_today"].append(uid)
     save_json(DAILY_SUBS_FILE, d)
+    save_daily_history() # Обновляем историю в реальном времени
 
 def build_today_subs_report() -> str:
     anchor = get_today_7am()
@@ -144,8 +146,13 @@ def save_daily_history():
     if not isinstance(history, dict): history = {}
     
     date_key = anchor.strftime("%Y-%m-%d")
+    end_anchor = anchor + timedelta(days=1)
+    
+    # Тот самый красивый заголовок с датами
+    date_label = f"{anchor.strftime('%d.%m')} 07:00 — {end_anchor.strftime('%d.%m')} 07:00"
+    
     history[date_key] = {
-        "date_str": anchor.strftime("%d.%m.%Y"),
+        "date_str": date_label,
         "total_joined": total_joined,
         "left_today": left_today_cnt,
         "stayed_today": stayed_today,
@@ -167,6 +174,7 @@ async def daily_7am_reporter():
             report_text = build_today_subs_report()
             await bot.send_message(ADMIN_ID, report_text, parse_mode="HTML")
             
+            # После сохранения в 07:00 создаем новую пустую базу
             new_anchor = get_today_7am(datetime.now(TZ) + timedelta(seconds=2))
             save_json(DAILY_SUBS_FILE, {"anchor_ts": new_anchor.timestamp(), "joined": {}, "left_from_today": [], "all_left_today": []})
         except asyncio.CancelledError: break
@@ -267,6 +275,9 @@ async def handle_get_dashboard(request):
     }, headers={"Access-Control-Allow-Origin": "*"})
 
 async def handle_get_history(request):
+    # Принудительно сохраняем историю перед отдачей, чтобы текущие цифры были актуальны
+    save_daily_history()
+    
     history = load_json(HISTORY_FILE)
     sorted_history = [history[k] for k in sorted(history.keys(), reverse=True)]
     return web.json_response(sorted_history, headers={"Access-Control-Allow-Origin": "*"})
