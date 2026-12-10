@@ -21,7 +21,7 @@ import zipfile
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("BOT_TOKEN")
 PORT = int(os.getenv("PORT", 8080)) 
-SOURCE_CHANNEL_ID = -1004306238403 
+SOURCE_CHANNEL_ID = -1003631292754 
 STORAGE_CHANNEL_ID = -1003721670958
 ADMIN_ID = 8720671692 # Твой ID для получения сводки в 07:00
 
